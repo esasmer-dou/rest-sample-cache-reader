@@ -9,6 +9,7 @@ public final class OutboundApplication {
     private OutboundApplication() {}
     public static void main(String[] args) {
         PropertiesLoader.load();
+        NativeStockHandler.validateConfiguration();
         if (PropertiesLoader.getBoolean("sample.edge.jwt.enabled", false)) AuthHandler_EdgeJwtPolicies.install();
         RestApplication.run(OutboundApplication.class, args);
     }

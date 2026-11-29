@@ -7,13 +7,13 @@
     <parent>
         <groupId>com.reactor</groupId>
         <artifactId>rust-java-platform-parent</artifactId>
-        <version>4.9.0</version>
+        <version>4.10.1</version>
         <relativePath/>
     </parent>
 
     <groupId>com.reactor.sample</groupId>
     <artifactId>rest-sample-cache-reader</artifactId>
-    <version>0.8.3</version>
+    <version>0.9.0</version>
     <packaging>jar</packaging>
 
     <name>rest-sample-cache-reader</name>
@@ -26,7 +26,7 @@
         <sample.build-directory>target</sample.build-directory>
         <sample.starter.artifact>rust-java-starter-cache-reader</sample.starter.artifact>
         <sample.model.scope>compile</sample.model.scope>
-        <java-rust-cache.version>0.9.3</java-rust-cache.version>
+        <java-rust-cache.version>0.10.0</java-rust-cache.version>
     </properties>
 
     <dependencyManagement>
@@ -74,6 +74,34 @@
     </repositories>
 
     <profiles>
+        <profile>
+            <id>native-rest-redis</id>
+            <properties>
+                <sample.build-directory>target-rest-redis</sample.build-directory>
+            </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>com.reactor</groupId>
+                    <artifactId>${sample.starter.artifact}</artifactId>
+                    <exclusions>
+                        <exclusion><groupId>com.reactor</groupId><artifactId>rust-java-rest</artifactId></exclusion>
+                        <exclusion><groupId>com.reactor</groupId><artifactId>java-rust-cache</artifactId></exclusion>
+                    </exclusions>
+                </dependency>
+                <dependency>
+                    <groupId>com.reactor</groupId>
+                    <artifactId>rust-java-rest</artifactId>
+                    <version>${rust-java-rest.version}</version>
+                    <classifier>rest-redis</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>com.reactor</groupId>
+                    <artifactId>java-rust-cache</artifactId>
+                    <version>${java-rust-cache.version}</version>
+                    <classifier>rest-redis</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
         <profile>
             <id>shared-slab</id>
             <properties>

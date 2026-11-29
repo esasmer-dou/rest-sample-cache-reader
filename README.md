@@ -38,7 +38,6 @@ The real projection read flow supports optional versioned L1 and owned JSON bodi
 
 [Usage guide](docs/functional-operations.md) · [Release notes](docs/RELEASE_NOTES_v0.8.3.md)
 
-
 Feature, run and error map: [Usage examples](docs/functional-operations.md).
 
 Optional example: [Read a Rust-owned binary buffer and produce JSON](NATIVE_VIEW.md).
@@ -56,6 +55,10 @@ The separate `trace-propagation` build demonstrates W3C parent IDs and retry hea
 Optional example: [Return raw Redis JSON through bounded shared native storage](SHARED_SLAB.md).
 The separate `shared-slab` build keeps Java handlers. OpenJ9 uses JNI slab; qualified HotSpot can select FFM.
 It does not replace versioned projection reads or change the default reader.
+
+Optional native package: [Use only HTTP + Redis native capabilities](NATIVE_REST_REDIS.md).
+The `native-rest-redis` source profile requires matching candidate classifier JARs.
+The ordinary full package stays the default.
 
 A small REST application that reads ready JSON snapshots from Redis.
 
@@ -244,6 +247,103 @@ java "-Dreactor.config.file=src/main/resources/config/production.properties;src/
 
 Reader and writer namespaces must match. If the writer publishes `crm.customer.campaign`, the reader must use the same campaign namespace.
 
+### Optional Async Detail and Segment Reads (Current Source)
+
+The sample keeps synchronous ID and segment HTTP handlers as its default.
+The generated reader also offers `customerAsync` and `segmentAsync`. Choose these
+methods explicitly when you want to release the JNI worker during the Redis wait.
+Return `CompletionStage<ResponseEntity<?>>` from that handler, as shown below.
+Rust waits for Redis on its separate runtime. Java keeps the handler, response
+policy and business decisions.
+
+```java
+@ProjectionIdRead(projection = "detail")
+CompletionStage<CacheReadResult> customerAsync(long id);
+
+// Inside a controller with the generated reader injected as `reads`:
+@GetMapping("/{id}")
+public CompletionStage<ResponseEntity<?>> customer(@PathVariable("id") long id) {
+    return reads.customerAsync(id).thenApply(result -> CacheResponses.reply(
+            result, "customer_not_cached", "customer_cache_not_ready", false));
+}
+```
+
+Use `java.util.concurrent.CompletionStage` and the existing framework annotations,
+cache result, HTTP response and `CacheResponses` imports. These are contract and
+controller fragments, not methods in the same class. Preserve your selected error
+policy in place of `false`. Do not block with `join()`/`get()` or add an executor
+per request. Keep the completion function short. Limits and timeouts still reject
+overload; async is not an unbounded queue. L1 remains optional. This async result
+path copies an L1 hit into a defensive byte array instead of transferring a pin.
+
+This is a source-checkout change, not a feature of the published `0.8.2` sample or
+cache `0.9.2` package. Use aligned sources until the next package is published.
+No profile silently changes the handler return type. Async is not automatically
+faster or smaller: the one-CPU detail/segment comparison did not pass the RPS,
+p99 and memory limits. Keep the synchronous default unless an equal-budget test
+of your workload supports the async choice. Completion stages and their shared
+Java timeout timer also have a cost; Redis I/O remains in Rust.
+
+### Native Deferred Reads (Source Only)
+
+The current reader contract also exposes `customerDeferred` and `segmentDeferred`.
+Use `CacheResponses.deferred(...).reply(...)` to hand the payload GET to the
+native HTTP lifecycle. Create the policy once when constructing the controller.
+Unlike the `CompletionStage` example above, this path does not return a Java
+future or deliver the Redis payload through a Java callback. Business decisions
+remain in the Java handler. Version lookup may still use the existing bounded
+metadata read; this is not a claim that every Redis operation is deferred.
+
+To try it on `/api/v1/cache/customers/{id}` and
+`/api/v1/cache/customers/segments/{segment}`, set these startup properties:
+
+```properties
+sample.errors.common-contract=true
+sample.cache.customer.native-deferred-http-enabled=true
+```
+
+The common error contract is required to preserve the HTTP 503 dependency
+response. Routes with L1 enabled keep their existing reader and ownership path.
+Other routes are unchanged. The option is off by default and requires aligned
+current cache, REST and native builds, including the new JNI exports.
+The published package and SO/DLL do not yet contain this path. Do not enable it
+by replacing only the Java classes. Its p99 acceptance remains open.
+See [the cache API example](https://github.com/esasmer-dou/java-rust-cache/blob/master/README.md#native-deferred-http-reads-source-only)
+for the one-pass ownership and response-policy rules.
+
+### Synchronous Redis Reads
+
+On the synchronous API, the Java handler waits for Rust to finish a Redis read. A single JNI worker can
+therefore leave the second Redis connection idle. Keep one worker for the
+memory-first `micro-rest` starting configuration. Only test a second worker if
+requests queue while the reader has spare CPU:
+
+```properties
+reactor.rust.jni.workers=2
+reactor.rust.jni.queue-capacity=128
+reactor.cache.redis.read-connections=2
+```
+
+This overlaps two I/O waits. It does not add a response cache or move business
+logic out of Java. The general `micro-rest` profile still uses one JNI worker.
+Do not increase the queue to compensate for a slow Redis server.
+Two workers are not automatically faster at the tail. At a one-CPU container
+limit, parallel work can exhaust the CPU quota and increase p99 and peak RSS.
+If that happens, return to `reactor.rust.jni.workers=1`; do not adopt the setting
+based on RPS alone.
+
+| Observation | What to check |
+|---|---|
+| Reader CPU is low, but requests wait | JNI worker count and Redis read connections together |
+| Both reader and writer slow down | Redis CPU quota, network time and Redis command time |
+| Redis is CPU-throttled | Redis capacity first; more reader threads cannot remove this limit |
+| RSS rises after changing workers | Compare load RSS and startup/warmup peak RSS, not only idle memory |
+
+Keep reader CPU, payloads and load identical when comparing settings. Redis must
+have the same capacity in both runs. A larger Redis CPU limit is a dependency
+capacity change, not a framework code optimization. Check RPS, p99 and memory
+together before adopting the recipe.
+
 ## Optional L1 Reads
 
 L1 was first introduced in sample `0.8.0` with cache `0.9.0` and REST/platform `4.8.0`.
@@ -328,12 +428,83 @@ exceeds 2 KiB, increase both `sample.cache.customer.detail.l1.max-entry-bytes` a
 `sample.cache.customer.segment.l1.max-bytes=655360`. This reserves more local memory.
 Keep the smaller recipe when larger replies are rare; they still return through Redis.
 
-On an L1 hit, the `CacheReadValue` response transfers an owned native handle through
-the REST response writer. Bytes are copied from the slab to the native HTTP buffer
-without a Java payload array. The Java handler is still called. This is not zero-copy networking.
-Rust owns the large native frame until sending ends. Returning it to the pool does not
-guarantee that its pages immediately return to the operating system.
+By default, an L1 `CacheReadValue` response uses the managed snapshot producer.
+Bytes are copied from the slab to the native HTTP response buffer without a Java
+payload array. A capacity retry retains the same snapshot; it does not replay the
+Java handler. Rust retains the resulting response bytes until sending ends.
 The original `CacheReadResult` getters still return independent byte arrays.
+
+### Opt-In Native Snapshot Transfer
+
+K-001: JNI. `reactor.cache.http.native-snapshot-enabled=false` remains the default
+in both the base settings and `config/l1.properties`. Enabling L1 alone does not
+enable native snapshot transfer. To select it explicitly at startup:
+
+```powershell
+mvn -q `
+  "-Dreactor.config.file=src/main/resources/config/l1.properties" `
+  "-Dreactor.cache.http.native-snapshot-enabled=true" `
+  compile exec:java
+```
+
+The existing detail (`/api/v1/cache/customers/{id}`) and segment
+(`/api/v1/cache/customers/segments/{segment}`) handlers already use
+`CacheReadValue` and `CacheResponses.reply(...)`; no new route is needed. For a
+direct-backed L1 snapshot at least `65536` bytes long, a matching REST 29 / Redis 6 native library with the
+borrowed-snapshot exports transfers its existing pin to Hyper through a small
+one-shot handle. The payload is not copied into the Java/JNI output buffer. This
+is not zero-copy networking: the socket/TLS stack may still copy bytes.
+
+Small replies stay on the managed direct-copy path even when transfer is enabled.
+The startup setting `reactor.cache.http.native-snapshot-min-bytes=65536` controls
+this guard. The corresponding environment variable is
+`REACTOR_CACHE_HTTP_NATIVE_SNAPSHOT_MIN_BYTES`. It does not change the L1 entry-size
+limits. The supplied small detail/segment recipe therefore stays on the copy path.
+The threshold is conservative, not a measured break-even point. Test larger
+payloads before selecting native transfer for production. A value of `0` forces
+nonempty eligible snapshots through the transfer attempt for diagnostics; it is
+not the recommended production setting. Empty bodies always keep the copy path.
+
+An in-flight body keeps its immutable slab bytes pinned across TTL expiry,
+eviction attempts, version refresh and reader close. Hyper releases its pin when
+it finishes consuming the body or drops it after a disconnect/error; this does
+not mean the client application has acknowledged receipt. Pinned slots cannot
+be overwritten. If every candidate slot is pinned, L1 insertion is skipped and
+the existing remote/heap response path remains available. Slow clients can pin
+capacity longer; retain the configured admission, response-byte, connection and
+timeout limits. After requests drain, `active_borrows` must return to zero.
+
+The response-byte budget stays reserved until the last transport reference is
+released, not just until the handler returns. The updated native source keeps
+that budget and the borrowed snapshot in one owner. No controller change is
+needed. This reduces internal owner allocations, not the configured L1 capacity.
+The updated native runtime also releases a synchronous handler's native response
+if its HTTP request is cancelled before delivery. This includes a result already
+waiting in the completion channel. Application code must not release it again.
+
+Heap snapshots, L1-disabled reads and older libraries without these exports keep
+the existing raw/managed copy path. Miss, stale and not-ready policies, UTF-8
+bytes, Java handlers/authentication and JSON formats do not change. Do not close
+or reuse a transferred snapshot in application code. The helper/framework owns
+cleanup. Set `-Dreactor.cache.http.native-snapshot-enabled=false` and restart to
+roll back without disabling L1. No per-request setting lookup or generic owner
+wrapper is added.
+
+```sh
+mvn -f java-rust-cache/pom.xml -Dtest=NativeSnapshotHttpTest \
+  -Dreactor.test.native-snapshot-http=true \
+  -Drust.lib.path=/absolute/path/to/fresh/librust_hyper.so test
+```
+
+The fixture starts isolated JVMs with transfer disabled/enabled and starts Hyper
+on an ephemeral port, accessed through loopback. The existing server binds
+`0.0.0.0`; keep the test pod isolated. It needs the matching REST+Redis binary,
+not a running Redis server. Its HTTP/2 peer advertises a zero stream window, so cache
+refresh/eviction occurs while Hyper definitely owns the body, independent of TCP
+buffer timing. It then verifies complete UTF-8 bytes or reads a prefix and resets
+the connection while the remaining body is still pinned.
+A second pin on the same L1 slot detects both leaks and double release. This is
+a lifecycle gate, not an RSS or throughput acceptance result.
 
 With L1 disabled, the current value route returns the Redis `byte[]` as a raw body,
 without a snapshot wrapper. Explicit `customerSnapshot(...)` / `segmentSnapshot(...)`
@@ -458,10 +629,6 @@ curl.exe http://127.0.0.1:18080/diagnostics/glowroot
 | SQL timing | Do not use | This reader does not connect to PostgreSQL |
 | Error and JVM investigation | `full` | Use for a short incident window |
 | Thread or heap output | `diagnostic` | Use only for an authorized operation |
-
-The `micro` production gate allows at most one exporter thread and a `3 MiB` resident-memory
-boundary. A collector outage does not stop reader traffic. Unsent telemetry is reflected in bounded
-drop counters. Do not expose `/diagnostics/glowroot` through a public ingress.
 
 Keep the default when telemetry is not required:
 

@@ -22,3 +22,10 @@ target-jwt-security/
 /docs/HANDOFF.md
 target-trace-propagation/
 target-shared-slab/
+
+# Local workspace output and maintainer-only tools
+/.tmp/
+/artifacts/
+/benchmarks/
+/scripts/
+/docker/compose/

@@ -39,7 +39,6 @@ Gerçek projection okuma akışı, isteğe bağlı sürümlü L1 ve sahipliği i
 
 [Kullanım rehberi](docs/functional-operations.tr.md) · [Sürüm notları](docs/RELEASE_NOTES_v0.8.3.tr.md)
 
-
 Özellik, çalıştırma ve hata eşleştirmesi: [Kullanım örnekleri](docs/functional-operations.tr.md).
 
 Kaynak kod örneği: [Rust'a ait binary buffer'ı okuyup JSON üretme](NATIVE_VIEW.tr.md).
@@ -57,6 +56,10 @@ Ayrı `trace-propagation` derlemesi W3C parent ID ve retry başlık korumasını
 İsteğe bağlı örnek: [Ham Redis JSON verisini sınırlı shared slab ile döndürme](SHARED_SLAB.tr.md).
 Ayrı `shared-slab` derlemesinde handler Java'da kalır. OpenJ9 JNI slab kullanır; uygun HotSpot için FFM seçilebilir.
 Sürümlü projection okuması ve varsayılan okuyucu değişmez.
+
+İsteğe bağlı native paket: [Yalnız HTTP + Redis yeteneklerini kullanın](NATIVE_REST_REDIS.tr.md).
+`native-rest-redis` kaynak profili için eşleşen aday classifier JAR'ları gerekir.
+Normal tam paket varsayılan olarak kalır.
 
 Redis'te hazır duran JSON snapshot'larını REST API ile sunan küçük bir uygulamadır.
 
@@ -245,6 +248,106 @@ java "-Dreactor.config.file=src/main/resources/config/production.properties;src/
 
 Reader ve writer namespace değerleri aynı olmalıdır. Writer `crm.customer.campaign` namespace'ine yazıyorsa reader da aynı değeri okumalıdır.
 
+### İsteğe Bağlı Async Detail ve Segment Okumaları (Güncel Kaynak)
+
+Sample'ın ID ve segment HTTP handler'ları varsayılan olarak senkron çalışır.
+Üretilen reader ayrıca `customerAsync` ve `segmentAsync` metotlarını sunar.
+Redis beklerken JNI worker'ın serbest kalmasını istiyorsanız bu metotları açıkça
+seçin. İlgili handler'dan aşağıdaki gibi `CompletionStage<ResponseEntity<?>>`
+döndürün. Redis yanıtını ayrı runtime üzerindeki Rust bekler. Handler, yanıt
+politikası ve iş kararları Java'da kalır.
+
+```java
+@ProjectionIdRead(projection = "detail")
+CompletionStage<CacheReadResult> customerAsync(long id);
+
+// Üretilen reader'ın `reads` adıyla enjekte edildiği controller içinde:
+@GetMapping("/{id}")
+public CompletionStage<ResponseEntity<?>> customer(@PathVariable("id") long id) {
+    return reads.customerAsync(id).thenApply(result -> CacheResponses.reply(
+            result, "customer_not_cached", "customer_cache_not_ready", false));
+}
+```
+
+`java.util.concurrent.CompletionStage` ile mevcut framework annotation, cache
+sonucu, HTTP yanıtı ve `CacheResponses` import'larını kullanın. Bunlar kontrat ve
+controller parçalarıdır; aynı sınıfa konmaz. `false` yerine kendi hata politikası
+seçiminizi koruyun. `join()`/`get()` ile beklemeyin. Her istekte executor açmayın.
+Tamamlanma fonksiyonunu kısa tutun. Sınırlar ve timeout'lar aşırı yükü yine reddeder;
+async kullanım sınırsız kuyruk anlamına gelmez. L1 isteğe bağlıdır. Bu async sonuç
+yolu, L1 hit durumunda pin devretmek yerine güvenli bir byte dizisi kopyalar.
+
+Bu değişiklik güncel kaynak kodundadır. Yayımlanmış `0.8.2` sample veya cache
+`0.9.2` paketinde yoktur. Yeni paket çıkana kadar uyumlu kaynakları birlikte
+derleyin. Hiçbir profil handler dönüş tipini kendiliğinden değiştirmez.
+Async kullanım her zaman daha hızlı veya daha küçük değildir. Bir CPU ile
+yapılan detail/segment karşılaştırması RPS, p99 ve bellek sınırlarını geçmedi.
+Kendi iş yükünüzü eşit kaynaklarla ölçmeden senkron varsayılanı değiştirmeyin.
+Completion stage nesneleri ile bunların ortak Java timeout zamanlayıcısı da
+kaynak tüketir. Redis I/O işi Rust'ta kalır.
+
+### Native Beklemeli Okumalar (Yalnız Güncel Kaynak)
+
+Güncel reader kontratı `customerDeferred` ve `segmentDeferred` metotlarını da
+sunar. Payload GET işini native HTTP yaşam döngüsüne bırakmak için
+`CacheResponses.deferred(...).reply(...)` kullanın. Politikayı controller
+oluşturulurken bir kez hazırlayın. Yukarıdaki `CompletionStage` örneğinden farklı
+olarak bu yol Java future döndürmez. Redis gövdesini Java callback'i ile taşımaz.
+İş kararları Java handler'da kalır. Sürüm bilgisi için mevcut sınırlı metadata
+okuması hâlâ kullanılabilir. Bütün Redis işlemlerinin ertelendiği iddia edilmez.
+
+Bu yolu `/api/v1/cache/customers/{id}` ve
+`/api/v1/cache/customers/segments/{segment}` rotalarında denemek için başlangıçta
+şu ayarları verin:
+
+```properties
+sample.errors.common-contract=true
+sample.cache.customer.native-deferred-http-enabled=true
+```
+
+Redis erişim hatasında aynı HTTP 503 yanıtını korumak için ortak hata sözleşmesi
+zorunludur. L1 açık rotalar mevcut okuma yolunu ve bellek sahipliğini korur.
+Diğer rotalar değişmez. Bu seçenek varsayılan olarak kapalıdır.
+Güncel cache, REST ve native kaynakları birlikte derlemek gerekir. Yeni JNI
+export'ları da bu derlemede bulunmalıdır. Yayımlanmış paket ve SO/DLL bu yolu
+henüz içermez. Yalnız Java sınıflarını değiştirerek açmayın. p99 kabulü açıktır.
+Tek kullanımlı sahiplik ve yanıt politikası kuralları için
+[cache API örneğine](https://github.com/esasmer-dou/java-rust-cache/blob/master/README.tr.md#native-beklemeli-http-okumaları-yalnız-güncel-kaynak)
+bakın.
+
+### Senkron Redis Okumaları
+
+Senkron API'de Java handler, Rust'ın Redis okumasını bitirmesini bekler. Tek JNI worker
+çalışıyorsa ikinci Redis bağlantısı boşta kalabilir. Bellek öncelikli `micro-rest`
+başlangıç ayarında tek worker kullanın. İstekler beklerken reader CPU'sunda
+boş kapasite varsa ikinci worker'ı yalnız yük testiyle deneyin:
+
+```properties
+reactor.rust.jni.workers=2
+reactor.rust.jni.queue-capacity=128
+reactor.cache.redis.read-connections=2
+```
+
+Bu ayar iki I/O beklemesini aynı anda yürütür. Yanıt cache'i eklemez. İş mantığı
+Java'da kalır. Genel `micro-rest` profili yine tek JNI worker kullanır.
+Yavaş bir Redis sunucusunu telafi etmek için kuyruğu büyütmeyin.
+İki worker, en yavaş istekleri her zaman hızlandırmaz. Bir CPU limitli container'da
+paralel işler CPU kotasını doldurabilir. Bu durumda p99 ve tepe RSS artabilir.
+Böyle bir artışta `reactor.rust.jni.workers=1` ayarına dönün. Yalnız RPS artışına
+bakarak iki worker'ı seçmeyin.
+
+| Gözlem | Neyi kontrol etmelisiniz? |
+|---|---|
+| Reader CPU'su düşük, istekler bekliyor | JNI worker sayısı ile Redis read bağlantı sayısını birlikte kontrol edin. |
+| Reader ve writer birlikte yavaşlıyor | Redis CPU kotasını, ağ süresini ve Redis komut süresini inceleyin. |
+| Redis CPU kotasına takılıyor | Önce Redis kapasitesini kontrol edin. Reader thread sayısını artırmak bu sınırı kaldırmaz. |
+| Worker değişikliğinden sonra RSS artıyor | Yük altındaki RSS ile başlangıç ve ısınma tepesini karşılaştırın. Yalnız boşta kalan belleğe bakmayın. |
+
+Ayarları karşılaştırırken reader CPU'su, veri boyutu ve yük aynı olmalıdır.
+Redis kapasitesi de iki koşuda aynı kalmalıdır. Redis CPU limitini artırmak,
+bağımlılığın kapasitesini değiştirmektir; framework kodunu hızlandırmak değildir.
+Bu ayarı seçmeden önce RPS, p99 ve belleği birlikte ölçün.
+
 ## İsteğe Bağlı L1 Okuma
 
 L1 ilk kez sample `0.8.0`, cache `0.9.0` ve REST/platform `4.8.0` ile sunuldu.
@@ -331,12 +434,82 @@ ve `sample.cache.customer.segment.l1.max-bytes=655360` kullanabilirsiniz. Bu se�
 daha fazla sabit bellek ayırır. Büyük yanıtlar nadirse küçük reçeteyi koruyun;
 bu yanıtlar yine Redis üzerinden döner.
 
-L1 hit'inde `CacheReadValue` yanıtı, sahipliği izlenen native handle'ı REST yanıt
-yazıcısına devreder. Veri, Java payload dizisi oluşturulmadan sabit alandan native
-HTTP buffer'a kopyalanır. Java handler yine çalışır; bu akış ağda sıfır kopya değildir.
-Büyük native frame, gönderim bitene kadar Rust tarafında tutulur. Havuza dönmesi,
-bu alanın hemen işletim sistemine bırakılacağı anlamına gelmez.
+Varsayılan L1 `CacheReadValue` yanıtı, sahipliği izlenen snapshot producer'ını
+kullanır. Veri, Java payload dizisi oluşturulmadan sabit alandan native HTTP yanıt
+buffer'ına kopyalanır. Kapasite tekrarında aynı snapshot korunur; Java handler
+yeniden çağrılmaz. Oluşan yanıt byte'ları gönderim bitene kadar Rust'ta tutulur.
 Mevcut `CacheReadResult` metotları bağımsız byte dizisi döndürmeye devam eder.
+
+### İsteğe Bağlı Native Snapshot Devri
+
+K-001: JNI. Hem temel ayarlarda hem `config/l1.properties` dosyasında
+`reactor.cache.http.native-snapshot-enabled=false` kalır. Yalnız L1'i açmak native
+snapshot devrini açmaz. Başlangıçta açıkça seçmek için:
+
+```powershell
+mvn -q `
+  "-Dreactor.config.file=src/main/resources/config/l1.properties" `
+  "-Dreactor.cache.http.native-snapshot-enabled=true" `
+  compile exec:java
+```
+
+Mevcut detail (`/api/v1/cache/customers/{id}`) ve segment
+(`/api/v1/cache/customers/segments/{segment}`) handler'ları zaten
+`CacheReadValue` ve `CacheResponses.reply(...)` kullanır; yeni route gerekmez.
+Borrowed-snapshot export'larını içeren uyumlu REST 29 / Redis 6 native kütüphane,
+en az `65536` byte uzunluğundaki direct-backed L1 snapshot'ının mevcut pin'ini küçük, tek kullanımlık bir handle
+ile Hyper'a devreder. Payload Java/JNI output buffer'ına kopyalanmaz. Bu, ağda
+sıfır kopya demek değildir; socket/TLS katmanı yine kopyalayabilir.
+
+Devir açık olsa da küçük yanıtlar mevcut doğrudan kopya yolunda kalır.
+Bu koruma başlangıçta okunan `reactor.cache.http.native-snapshot-min-bytes=65536`
+ayarıyla seçilir. Environment variable karşılığı
+`REACTOR_CACHE_HTTP_NATIVE_SNAPSHOT_MIN_BYTES` olur. L1 kayıt boyutu sınırları
+değişmez. Bu yüzden örnekteki küçük detail/segment reçetesi kopya yolunu korur.
+Eşik, temkinli bir başlangıç değeridir; her iş yükünde daha hızlı olduğu ölçülmüş
+bir sınır değildir. Büyük yanıtları production seçimi öncesinde ayrıca ölçün.
+Tanılama için `0` verirseniz boş olmayan uygun snapshot'larda devir denenir.
+Production için bu zorlamayı önermiyoruz. Boş yanıtlar kopya yolunda kalır.
+
+Açık yanıtın değişmez byte'ları TTL sonu, eviction denemesi, sürüm yenilemesi ve
+reader kapanışında pin'li kalır. Hyper body'yi tüketince veya disconnect/hata
+nedeniyle bırakınca kendi pin'ini bırakır; bu, istemci uygulamasından alındı onayı
+geldiği anlamına gelmez. Pin'li slot üzerine yazılmaz. Tüm aday slot'lar pin'liyse
+L1'e ekleme atlanır; mevcut remote/heap yanıt yolu kullanılabilir. Yavaş istemci
+kapasiteyi daha uzun tutabilir. Mevcut admission, yanıt byte bütçesi, bağlantı ve
+timeout sınırlarını koruyun. İstekler bittikten sonra `active_borrows` sıfır olmalıdır.
+
+Yanıt byte bütçesi handler döndüğünde değil, son taşıma referansı bırakıldığında
+serbest kalır. Güncel native kaynak kodu, bu bütçeyi ve ödünç alınan snapshot'ı tek
+sahiplik nesnesinde tutar. Controller kodunu değiştirmeniz gerekmez. Bu düzenleme
+iç nesne tahsisini azaltır; ayarladığınız L1 kapasitesini küçültmez.
+Güncel native runtime, senkron handler'ın HTTP isteği teslimden önce iptal olursa
+native yanıtı da bırakır. Sonucun tamamlanma kanalında bekliyor olması bu davranışı
+değiştirmez. Uygulama kodu aynı yanıtı yeniden serbest bırakmamalıdır.
+
+Heap snapshot, L1 kapalı okuma ve export'ları içermeyen eski kütüphane mevcut
+raw/managed kopya yolunu korur. Miss, stale ve not-ready politikaları, UTF-8
+byte'ları, Java handler/authentication ve JSON biçimi değişmez. Devredilen
+snapshot'ı uygulama kodunda kapatmayın veya yeniden kullanmayın; temizliği
+helper/framework yönetir. L1'i kapatmadan geri dönmek için
+`-Dreactor.cache.http.native-snapshot-enabled=false` ile yeniden başlatın.
+İstek başına ayar okuma veya genel sahiplik wrapper'ı eklenmez.
+
+```sh
+mvn -f java-rust-cache/pom.xml -Dtest=NativeSnapshotHttpTest \
+  -Dreactor.test.native-snapshot-http=true \
+  -Drust.lib.path=/absolute/path/to/fresh/librust_hyper.so test
+```
+
+Fixture, devir kapalı/açık olacak şekilde ayrı JVM'ler açar. Hyper boş bir portta
+başlar ve istemci loopback'ten bağlanır. Mevcut server `0.0.0.0` adresine bind
+eder; test pod'unu izole tutun. Uyumlu REST+Redis binary gerekir; çalışan Redis gerekmez.
+HTTP/2 istemcisi sıfır stream window bildirir. Böylece TCP buffer zamanlamasına
+bağlı kalmadan, body kesin Hyper'dayken refresh/eviction uygulanır. Sonra UTF-8
+yanıtın tamamı doğrulanır veya başlangıcı okunup kalan body pin'liyken bağlantı
+reset edilir. Aynı L1 slot'undaki ikinci
+pin hem sızıntıyı hem çift release'i yakalar. Bu bir lifecycle kapısıdır; RSS veya
+throughput kabul sonucu değildir.
 
 L1 kapalıyken mevcut value route'u Redis `byte[]` sonucunu raw body olarak döndürür;
 snapshot sarmalayıcısı oluşturmaz. Açık `customerSnapshot(...)` / `segmentSnapshot(...)`
@@ -463,10 +636,6 @@ curl.exe http://127.0.0.1:18080/diagnostics/glowroot
 | SQL ölçümü | Kullanmayın | Reader PostgreSQL'e bağlanmaz |
 | Hata ve JVM incelemesi | `full` | Kısa inceleme süresi için kullanın |
 | Thread veya heap çıktısı | `diagnostic` | Yalnız yetkili operasyon sırasında açın |
-
-`micro` production gate'i en fazla bir exporter thread'i ve `3 MiB` yerleşik bellek sınırıyla
-doğrulanmıştır. Collector erişilemezse reader trafiği devam eder. Gönderilemeyen telemetri sınırlı
-drop sayaçlarına yansır. `/diagnostics/glowroot` endpoint'ini public ingress'e açmayın.
 
 Agent'i kullanmayacaksanız şu varsayılanı koruyun:
 

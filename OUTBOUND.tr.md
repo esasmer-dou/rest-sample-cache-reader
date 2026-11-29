@@ -20,10 +20,10 @@ uygulama profillerini aynı derlemede birleştirmeyin.
 | Geçersiz HS256 token'ını erken reddetme | İstenirse Rust; JNI kuyruğundan önce |
 | Geçerli kimlik, rol ve iş yetkisi | Mevcut Java security starter'ı |
 
-Bu derlemede Redis veya veritabanı çağrısı yoktur. Native HTTP yalnız `http://`
-kabul eder. HTTPS, proxy veya HTTP/2 gerekiyorsa
-`reactor.http-client.transport=jdk` seçin. Native HTTPS adresi başlangıçta hata
-verir. Bağlantı gizlice HTTP'ye çevrilmez.
+Bu derlemede Redis veya veritabanı çağrısı yoktur. Güncel ve eşleşen native
+transport, HTTP/1 üzerinde HTTP ve doğrulanan HTTPS destekler. Proxy veya HTTP/2
+için JDK decoder yolunu seçin. Aşağıdaki native yanıt aktarımı native transport
+gerektirir; JDK decoder yoluna kendiliğinden geçmez.
 
 ## Eşleşen Bağımlılıklarla Derleyin
 
@@ -53,7 +53,7 @@ mvn -Poutbound -Drust.lib.path=/opt/native/librust_hyper.so exec:java
 ```
 
 Aynı ana sınıf bu ayarlarla yalnız `StockBackend` bileşenini başlatır.
-Kullanılmayan istemciler oluşturulmaz. Servis küçük JSON, daha büyük JSON ve
+Kullanılmayan istemciler oluşturulmaz. Servis küçük/büyük JSON, ikili veri ve
 bilerek HTTP 500 döndüren bir hata adresi sunar.
 
 ## REST Uygulamasını Başlatın
@@ -80,9 +80,96 @@ metodun devresi açıkken 503 alır. Small ve heavy metotlarının devreleri ayr
 Örnekte kısa bir toparlanma süresi vardır. Gerçek servisiniz için uygun süreyi
 seçin.
 
-Controller `CompletionStage<RawResponse>` döndürür. JNI worker çağrıyı başlatır;
-socket sonucunu beklerken bloke olmaz. Yanıt yine Java `byte[]` ve `RawResponse`
-nesnelerine dönüşür. Bu örnek sıfır kopyalı native response handle kullanmaz.
+Mevcut decoder rotaları `CompletionStage<RawResponse>` döndürür. JNI worker socket
+sonucunu beklemez. Yanıt yine Java `byte[]` ve `RawResponse` nesnelerine dönüşür.
+Ayrı native aktarım rotalarını açmak bu davranışı değiştirmez.
+
+## Native Gövde Aktarımını Açın
+
+K-001: JNI. Güncel core, HTTP starter ve full native artifact aynı kaynak revizyonundan
+olmalı; native response completion desteği bulunmalı. Eski binary'de yalnız
+`outbound-http` bulunması yeterli değildir. Dar REST+Redis adayı bu örneği desteklemez.
+Yeni feature birleşimi veya FFM yolu gerekmez.
+
+`sample.outbound.native-response.enabled` varsayılan olarak `false` değerindedir.
+Aktarım rotaları yalnız bu `outbound` profilinde, açıkça etkinleştirilince oluşur.
+Yukarıdaki upstream ve base URL ayarını koruyup uygulamayı yeniden başlatın:
+
+```sh
+SAMPLE_OUTBOUND_NATIVE_RESPONSE_ENABLED=true \
+REACTOR_HTTP_CLIENT_TRANSPORT=rust-native \
+REACTOR_HTTP_CLIENT_MAX_RESPONSE_BYTES=262144 \
+mvn -Poutbound -Drust.lib.path=/opt/native/librust_hyper.so exec:java
+```
+
+| Aktarım rotası | Yerel upstream örneği |
+| --- | --- |
+| `/api/v1/stock/native/small` | Küçük JSON |
+| `/api/v1/stock/native/large` | 128 KiB açıklama içeren JSON |
+| `/api/v1/stock/native/binary` | NUL ve UTF-8 olmayan değerler içeren ikili veri |
+| `/api/v1/stock/native/error` | Özgün gövdesiyle HTTP 500 |
+
+Handler doğrudan `PreparedRequest.request().executeNativeResponse()` döndürür.
+`getBody()` çağırmayın, gövdeyi decode/encode etmeyin ve döndürmeden önce yanıtı
+kapatmayın: sahipliği REST completion devralır. Status, content type ve uçtan uca
+header'lar korunur. Bu sabit GET çağrılarının zaman aşımı 2 saniyedir; retry ve
+otomatik devre kesici yoktur. `/api/v1/stock/error` mevcut devre kesicisini korur.
+Yanlış transport, kapalı outbound, kapalı native TLS seçimi veya 256 KiB altındaki
+yanıt limiti REST uygulaması başlamadan hata verir. TLS güven ve hostname
+doğrulaması transport katmanında kalır.
+
+Upstream status iki native handle-completion capability'sinde de korunur.
+Capability 1, status `0` "sahipliği devralınan native yanıtın status'unu koru"
+anlamına geldiğinde mevcut encoded-frame fallback yolunu kullanır. Capability 2
+bu değeri doğrudan handle yolunda destekler; bu bir iç optimizasyondur. Public
+sözleşme veya yayımlanmış ABI sürümü değişmez; REST JNI ABI `29` kalır.
+Capability-1 kütüphaneyle de eşleşen güncel Java completion bridge'i kullanın.
+
+İlk 2026-11-01 EmaTech koşusu capability-1 fallback yolunu gerçek HTTP ile doğruladı:
+küçük/büyük/ikili gövde, header ve upstream HTTP 500; ayrıca legacy decoder ve
+opt-in kapalı davranışı. Core 59, sample contract 4 ve live 1 test geçti; skip yok.
+Sonraki v13 capability-2 kabulünde gerçek P02/P03 HTTP ve threshold kontrollerini
+içeren 69 seçili test geçti; skip yok. Güncel `CacheResponsesTest` ayrı çalıştı:
+9 test geçti, skip yok. REST JNI ABI `29` kalır; bu sonuçlar RSS/throughput kabulü
+değildir.
+
+## Outbound Runtime'ını Tekrar Kullanın
+
+`NativeStockHandler` ve generated decoder istemcisi aynı yönetilen
+`ReactorHttpClientRuntime` nesnesini kullanır. Sabit metadata bir kez hazırlanır;
+yanıt saklanmaz. Handler içinde `fromProperties()` çağırmayın ve runtime'ı
+kapatmayın; yaşam döngüsünü uygulama kapanışı yönetir. Güncel Rust outbound
+executor'ı, worker sayısı eşleşen native istemciler arasında da paylaşılır.
+Hyper ve agent executor'ları birleştirilmez. Ayrı native istemcilerin bağlantı/TLS
+durumu ve bütçeleri ayrıdır; ayrı Java runtime'larının completion worker'ları
+yine ayrıdır. Enjekte edilen runtime üzerinde yeni mantıksal istemci oluşturmak
+yeni runtime/thread kümesi oluşturmaz.
+
+v13 EmaTech native socket suite'i 32 testle geçti; skip yok. Buna
+`NativeHttpTransportTest#slowClientDoesNotBlockOtherClientOnSharedIoExecutor`
+dahildir. İki client eşleşen tek-worker outbound executor kullanır; completion
+worker'ları ayrıdır. Yavaş origin sınırlı bir latch arkasında tutulurken hızlı
+origin'e dört çağrı tamamlanır. Yavaş client kapatılınca bekleyen çağrısı sonlanır;
+hızlı client'ın decoded ve owned-native yanıtları çalışmaya devam eder. Bu,
+outbound API 1 ilerleme/kapanış izolasyonu testidir; inbound capability-2
+completion yolunun testi değildir. Watchdog bir gecikme hedefi değildir; kesin
+scheduling fairness, RSS ve throughput kabulü ayrı kalır. Bu koşuda v13 kullanıldı,
+sonraki v14 adayı doğrulanmış sayılmaz.
+
+Eşleşen workspace bağımlılıklarıyla uzak kabul ortamında seri çalıştırın:
+
+```sh
+mvn -Poutbound -Dtest=NativeStockHandlerContractTest test
+mvn -Poutbound -Dtest=NativeResponseForwardingLiveTest \
+  -Dreactor.test.outbound-native-response=true \
+  -Drust.lib.path=/opt/native/librust_hyper.so test
+```
+
+İlk suite JNI kullanmaz. İkincisi yerel fixture ile decoder-only/native-enabled
+uygulamaları sırayla başlatır; küçük/büyük/ikili/hatalı yanıtları karşılaştırır ve
+decoder rotasını da çağırır. Tek başına JUnit console kullanılırsa
+`reactor.test.child-classpath` tam outbound sınıf/resource ve bağımlılık classpath'i
+olmalıdır. Bunlar sözleşme kontrolleridir; RSS/throughput kabulü değildir.
 
 ## Geçersiz Token'ı Rust'ta Reddedin
 
@@ -131,7 +218,7 @@ Sayaçlar kullanıcı veya token bilgisi içermez.
 
 ## Yanıt Gövdesi Nasıl Taşınır?
 
-Native HTTP, her çağrı için tek bir gövde dizisi döndürür. Tamamlama bilgisi ayrı
+Decoder yolu, her çağrı için tek bir gövde dizisi döndürür. Tamamlama bilgisi ayrı
 taşınır. Java, gövdeyi ikinci bir yanıt dizisinden çıkarıp yeniden kopyalamaz.
 Mevcut `byte[]`, String ve DTO decoder kullanımı değişmez. Aynı kaynak setine ait
 native binary'yi kullanın. Gerekli split-completion sembolü başlangıçta denetlenir.
@@ -179,7 +266,7 @@ kullanılır; path buffer'ı ayrılmaz. Uygulamada ek ayar yapmanız gerekmez.
 | --- | --- |
 | Devre kesici olmadan native HTTP | `sample.outbound.breaker.enabled=false`; yalnız `StockClient` oluşturulur |
 | Bağımlılık hatasını sınırlamak | `sample.outbound.breaker.enabled=true`; yalnız `ProtectedStockClient` oluşturulur |
-| HTTPS servisini çağırmak | `reactor.http-client.transport=jdk`; native outbound worker'ları oluşturulmaz |
+| HTTPS servisini çağırmak | Güncel eşleşen native TLS transport veya decoder rotaları için `reactor.http-client.transport=jdk` |
 | Geçersiz HS256 trafiğini erken kesmek | `sample.edge.jwt.enabled=true`; eşleşen native özellik ve Java güvenliği gerekir |
 | Native sayaçları yerelde görmek | `sample.diagnostics.enabled=true`; `/api/v1/account/metrics` açılır; dışarıya açmayın |
 
