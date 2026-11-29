@@ -2,7 +2,7 @@
 
 ## 0.9.0 - 2026-11-29
 
-Aligned with REST/platform `4.10.1`, cache `0.10.0`, plain Dubbo `0.10.0` and Spring Dubbo `0.9.1`. Includes the outbound sample's native response forwarding
+Aligned with REST/platform `4.10.1`, cache `0.10.0`, plain Dubbo `0.10.0` and Spring Dubbo `0.9.2`. Includes the outbound sample's native response forwarding
 (`NativeStockHandler`, opt-in through `sample.outbound.native-response.enabled`) and
 the deferred native cache HTTP path (`sample.cache.customer.native-deferred-http-enabled`).
 The deferred path stays off: in a paired measurement it was slower than the default
