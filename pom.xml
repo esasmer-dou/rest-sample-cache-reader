@@ -7,7 +7,7 @@
     <parent>
         <groupId>com.reactor</groupId>
         <artifactId>rust-java-platform-parent</artifactId>
-        <version>4.10.1</version>
+        <version>4.11.0</version>
         <relativePath/>
     </parent>
 
@@ -26,7 +26,7 @@
         <sample.build-directory>target</sample.build-directory>
         <sample.starter.artifact>rust-java-starter-cache-reader</sample.starter.artifact>
         <sample.model.scope>compile</sample.model.scope>
-        <java-rust-cache.version>0.10.0</java-rust-cache.version>
+        <java-rust-cache.version>0.11.0</java-rust-cache.version>
     </properties>
 
     <dependencyManagement>
